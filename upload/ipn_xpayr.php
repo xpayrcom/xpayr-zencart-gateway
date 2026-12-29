@@ -77,86 +77,88 @@ if ($secret === '') {
     }
 }
 
-$payload = json_decode($raw, true);
-if (!is_array($payload)) {
+require_once DIR_FS_CATALOG . 'includes/classes/XpayrWebhookGuard.php';
+
+$event = XpayrWebhookGuard::parseEvent($raw);
+if ($event === null) {
     xpayr_json_response(400, ['ok' => false, 'error' => 'invalid json']);
 }
 
-$eventType = strtolower((string) ($payload['type'] ?? $payload['event'] ?? ''));
-$data = isset($payload['data']) && is_array($payload['data']) ? $payload['data'] : [];
-
-$sessionId = trim((string) ($data['session_id'] ?? $data['id'] ?? ''));
-$invoiceId = trim((string) ($data['invoice_id'] ?? ''));
-$status = strtolower((string) ($data['status'] ?? ''));
-$meta = isset($data['metadata']) && is_array($data['metadata']) ? $data['metadata'] : [];
-$orderReference = trim((string) ($meta['order_id'] ?? $meta['order_reference'] ?? ''));
+$eventType = $event['type'] === 'payment.confirmed' ? 'payment.completed' : $event['type'];
+$sessionId = $event['session_id'];
+$invoiceId = '';
+$meta = $event['metadata'];
+$orderReference = trim((string) ($meta['order_id'] ?? ''));
 $orderId = isset($meta['zencart_order_id']) ? (int) $meta['zencart_order_id'] : 0;
 
-if ($eventType === '' && $status !== '') {
-    $eventType = 'payment.' . $status;
+if ($sessionId === '' || $orderId <= 0) {
+    xpayr_json_response(400, ['ok' => false, 'error' => 'order reference missing']);
+}
+if (!in_array($eventType, ['payment.completed', 'payment.failed', 'payment.expired'], true)) {
+    xpayr_json_response(200, ['ok' => true, 'ignored' => true]);
 }
 
 $table = xpayr_transaction_table();
-$row = null;
-
-if ($sessionId !== '') {
-    $q = $db->Execute("SELECT * FROM " . $table . " WHERE session_id = '" . zen_db_input($sessionId) . "' LIMIT 1");
-    if (!$q->EOF) {
-        $row = $q->fields;
-    }
+$storedSession = '';
+$q = $db->Execute("SELECT session_id FROM " . $table . " WHERE order_id = '" . (int) $orderId . "' LIMIT 1");
+if (!$q->EOF) {
+    $storedSession = trim((string) $q->fields['session_id']);
 }
 
-if (!$row && $invoiceId !== '') {
-    $q = $db->Execute("SELECT * FROM " . $table . " WHERE invoice_id = '" . zen_db_input($invoiceId) . "' LIMIT 1");
-    if (!$q->EOF) {
-        $row = $q->fields;
-    }
-}
-
-if (!$row && $orderReference !== '') {
-    $q = $db->Execute("SELECT * FROM " . $table . " WHERE order_reference = '" . zen_db_input($orderReference) . "' LIMIT 1");
-    if (!$q->EOF) {
-        $row = $q->fields;
-    }
-}
-
-if ($row && !empty($row['order_id'])) {
-    $orderId = (int) $row['order_id'];
-}
-
-if ($orderId <= 0 && preg_match('/^ZC-(\d+)$/', $orderReference, $m)) {
-    $orderId = (int) $m[1];
-}
-
-if ($orderId <= 0) {
-    xpayr_log('Order not found for webhook payload: ' . $raw, true);
+$orderRow = $db->Execute("SELECT orders_status, order_total FROM " . TABLE_ORDERS . " WHERE orders_id = '" . (int) $orderId . "' LIMIT 1");
+if ($orderRow->EOF) {
+    xpayr_log('Order not found for webhook, order ' . (int) $orderId, true);
     xpayr_json_response(404, ['ok' => false, 'error' => 'order not found']);
+}
+
+// A valid signature is not enough: ask the XPayr API about this session and make sure
+// it belongs to this order, is live, and covers the order total.
+$apiSecret = trim((string) xpayr_cfg('MODULE_PAYMENT_XPAYR_SECRET_KEY', ''));
+$api = XpayrWebhookGuard::fetchSession((string) xpayr_cfg('MODULE_PAYMENT_XPAYR_API_BASE_URL', 'https://xpayr.com/api/v1'), $apiSecret, $sessionId);
+if (empty($api['ok'])) {
+    xpayr_log('Webhook not applied: XPayr API could not confirm session ' . $sessionId, true);
+    xpayr_json_response(503, ['ok' => false, 'error' => 'api unavailable']);
+}
+
+$verdict = XpayrWebhookGuard::evaluate($event, $api, [
+    'order_ref' => (string) $orderId,
+    'ref_keys' => ['zencart_order_id'],
+    'order_total' => (float) $orderRow->fields['order_total'],
+    'currency' => (string) xpayr_cfg('MODULE_PAYMENT_XPAYR_CURRENCY', 'USDC'),
+    'secret_key' => $apiSecret,
+    'stored_session' => $storedSession,
+    'require_paid' => $eventType === 'payment.completed',
+]);
+if (empty($verdict['ok'])) {
+    xpayr_log('Webhook rejected for order ' . (int) $orderId . ': ' . $verdict['reason'], true);
+    xpayr_json_response(409, ['ok' => false, 'error' => 'rejected', 'reason' => $verdict['reason']]);
 }
 
 $paidStatus = (int) xpayr_cfg('MODULE_PAYMENT_XPAYR_ORDER_STATUS_ID_PAID', '2');
 $failedStatus = (int) xpayr_cfg('MODULE_PAYMENT_XPAYR_ORDER_STATUS_ID_FAILED', '1');
 $defaultStatus = (int) xpayr_cfg('MODULE_PAYMENT_XPAYR_ORDER_STATUS_ID', '1');
+$currentStatus = (int) $orderRow->fields['orders_status'];
 
-$newStatus = $defaultStatus;
-$historyComment = 'XPayr webhook received';
-$txStatus = $status !== '' ? $status : 'pending';
-
-if (in_array($eventType, ['payment.completed', 'payment.confirmed'], true) || $status === 'completed' || $status === 'confirmed') {
+if ($eventType === 'payment.completed') {
     $newStatus = $paidStatus;
-    $historyComment = 'XPayr payment completed';
+    $historyComment = 'XPayr payment completed (confirmed by XPayr API)';
     $txStatus = 'completed';
-} elseif (in_array($eventType, ['payment.failed'], true) || $status === 'failed') {
+} elseif ($eventType === 'payment.failed') {
     $newStatus = $failedStatus;
     $historyComment = 'XPayr payment failed';
     $txStatus = 'failed';
-} elseif (in_array($eventType, ['payment.expired'], true) || $status === 'expired') {
+} else {
     $newStatus = $failedStatus;
     $historyComment = 'XPayr payment expired';
     $txStatus = 'expired';
-} elseif (in_array($eventType, ['payment.pending', 'payment.processing'], true) || in_array($status, ['pending', 'processing'], true)) {
-    $newStatus = $defaultStatus;
-    $historyComment = 'XPayr payment pending';
-    $txStatus = 'pending';
+}
+
+if ($currentStatus === $paidStatus && $eventType === 'payment.completed') {
+    xpayr_json_response(200, ['ok' => true, 'already' => true]);
+}
+if ($currentStatus !== $defaultStatus) {
+    // Paid, cancelled, shipped or refunded orders are never changed by a webhook.
+    xpayr_json_response(200, ['ok' => true, 'ignored' => 'order not awaiting payment']);
 }
 
 $db->Execute(
@@ -184,7 +186,7 @@ $safeSession = zen_db_input(substr((string) $sessionId, 0, 80));
 $safeInvoice = zen_db_input(substr((string) $invoiceId, 0, 32));
 $safeReference = zen_db_input(substr((string) $orderReference, 0, 64));
 $safeStatus = zen_db_input(substr((string) $txStatus, 0, 32));
-$safePayload = zen_db_input($raw);
+$safePayload = zen_db_input(substr($raw, 0, 60000));
 
 $exists = $db->Execute("SELECT id FROM " . $table . " WHERE order_id = '" . (int) $orderId . "' LIMIT 1");
 if ($exists->EOF) {
